@@ -5,8 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime"
+	"os"
+	"path/filepath"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"maunium.net/go/mautrix/id"
 
 	"github.com/secretbol/go-element/internal/infra/matrix"
 )
@@ -34,6 +38,13 @@ type sendArgs struct {
 	Room string `json:"room" jsonschema:"room id, alias, user (the DM with them), or room name"`
 	Text string `json:"text" jsonschema:"message in Markdown"`
 	Yes  bool   `json:"yes,omitempty" jsonschema:"false (default) is a dry run that only shows the resolved room; true really sends"`
+}
+
+type sendFileArgs struct {
+	Room string `json:"room" jsonschema:"room id, alias, user (the DM with them), or room name"`
+	Path string `json:"path" jsonschema:"absolute path of the local file to send"`
+	Name string `json:"name,omitempty" jsonschema:"file name the recipients see; default the path's base name"`
+	Yes  bool   `json:"yes,omitempty" jsonschema:"false (default) is a dry run that only shows the resolved room and file; true really sends"`
 }
 
 type identity struct {
@@ -64,6 +75,13 @@ type sendOut struct {
 	Note    string `json:"note,omitempty"`
 }
 
+type sendFileOut struct {
+	sendOut
+
+	File string `json:"file"`
+	Size int    `json:"size"`
+}
+
 type readOut struct {
 	Room    string `json:"room"`
 	EventID string `json:"event_id"`
@@ -72,7 +90,7 @@ type readOut struct {
 // New registers every tool on a new server.
 func New(c *matrix.Client, l *matrix.Listener, version string) *Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "go-element", Version: version}, &mcp.ServerOptions{
-		Instructions: "Matrix/Element as the logged-in user. Writes are dry runs until send is called with yes=true; " +
+		Instructions: "Matrix/Element as the logged-in user. Writes are dry runs until send or send_file is called with yes=true; " +
 			"send only what the user asked for, to the room they named, and check the member count first (a DM has 2).",
 	})
 
@@ -126,19 +144,9 @@ func New(c *matrix.Client, l *matrix.Listener, version string) *Server {
 			if a.Text == "" {
 				return nil, sendOut{}, errors.New("text is empty")
 			}
-			rid, err := c.Resolve(ctx, a.Room)
+			rid, out, err := target(ctx, c, a.Room)
 			if err != nil {
-				return nil, sendOut{}, fmt.Errorf("resolve: %w", err)
-			}
-			rooms, err := c.Rooms(ctx)
-			if err != nil {
-				return nil, sendOut{}, fmt.Errorf("rooms: %w", err)
-			}
-			out := sendOut{Room: string(rid)}
-			for _, r := range rooms {
-				if r.ID == rid {
-					out.Name, out.Members = r.Name, r.Members
-				}
+				return nil, sendOut{}, err
 			}
 			if !a.Yes {
 				out.Note = "dry run: nothing sent. Call again with yes=true to send."
@@ -147,6 +155,38 @@ func New(c *matrix.Client, l *matrix.Listener, version string) *Server {
 			ev, err := c.Send(ctx, rid, a.Text)
 			if err != nil {
 				return nil, sendOut{}, fmt.Errorf("send: %w", err)
+			}
+			out.Sent, out.EventID = true, string(ev)
+			return nil, out, nil
+		})
+
+	mcp.AddTool(srv, &mcp.Tool{Name: "send_file", Description: "Upload a local file and send it as the user, " +
+		"encrypted in an encrypted room. Dry run unless yes=true."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, a sendFileArgs) (*mcp.CallToolResult, sendFileOut, error) {
+			if !filepath.IsAbs(a.Path) {
+				return nil, sendFileOut{}, errors.New("path must be absolute")
+			}
+			data, err := os.ReadFile(a.Path)
+			if err != nil {
+				return nil, sendFileOut{}, fmt.Errorf("read: %w", err)
+			}
+			name := a.Name
+			if name == "" {
+				name = filepath.Base(a.Path)
+			}
+			rid, base, err := target(ctx, c, a.Room)
+			if err != nil {
+				return nil, sendFileOut{}, err
+			}
+			out := sendFileOut{sendOut: base, File: name, Size: len(data)}
+			if !a.Yes {
+				out.Note = "dry run: nothing sent. Call again with yes=true to send."
+				return nil, out, nil
+			}
+			mimeType := mime.TypeByExtension(filepath.Ext(name))
+			ev, err := c.SendFile(ctx, rid, name, mimeType, data)
+			if err != nil {
+				return nil, sendFileOut{}, fmt.Errorf("send file: %w", err)
 			}
 			out.Sent, out.EventID = true, string(ev)
 			return nil, out, nil
@@ -206,6 +246,26 @@ func addVerificationTools(srv *mcp.Server, c *matrix.Client, l *matrix.Listener)
 			out, err := snapshot(ctx, "answer sent; call verification to see the outcome")
 			return nil, out, err
 		})
+}
+
+// target resolves a room and fills in its name and member count, so a dry run
+// shows where a write would go.
+func target(ctx context.Context, c *matrix.Client, spec string) (id.RoomID, sendOut, error) {
+	rid, err := c.Resolve(ctx, spec)
+	if err != nil {
+		return "", sendOut{}, fmt.Errorf("resolve: %w", err)
+	}
+	rooms, err := c.Rooms(ctx)
+	if err != nil {
+		return "", sendOut{}, fmt.Errorf("rooms: %w", err)
+	}
+	out := sendOut{Room: string(rid)}
+	for _, r := range rooms {
+		if r.ID == rid {
+			out.Name, out.Members = r.Name, r.Members
+		}
+	}
+	return rid, out, nil
 }
 
 // Run serves MCP over stdio until the context ends.

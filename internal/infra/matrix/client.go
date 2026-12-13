@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/crypto/attachment"
 	"maunium.net/go/mautrix/crypto/cryptohelper"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/format"
@@ -364,8 +365,65 @@ func (c *Client) Send(ctx context.Context, rid id.RoomID, markdown string) (id.E
 		return "", err
 	}
 	content := format.RenderMarkdown(markdown, true, false)
+	return c.sendContent(ctx, rid, encrypted, &content)
+}
+
+// MaxFileSize caps SendFile; homeservers commonly refuse uploads above 50 MiB.
+const MaxFileSize = 50 << 20
+
+// SendFile uploads a file and posts it as an m.file message named name. In an
+// encrypted room the file is encrypted (AES-CTR, as the spec's encrypted
+// attachments) before upload, so the media repository only ever holds
+// ciphertext, and the message carrying the key is itself encrypted; the call
+// fails rather than upload or send anything in the clear. data is encrypted in
+// place, so the caller must not use it afterwards.
+func (c *Client) SendFile(ctx context.Context, rid id.RoomID, name, mimeType string, data []byte) (id.EventID, error) {
+	if len(data) > MaxFileSize {
+		return "", fmt.Errorf("file is %d bytes, over the %d byte limit", len(data), MaxFileSize)
+	}
+	encrypted, err := c.loadRoomState(ctx, rid)
+	if err != nil {
+		return "", err
+	}
+	if encrypted && c.crypto == nil {
+		return "", ErrCannotEncrypt
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	content := event.MessageEventContent{
+		MsgType:  event.MsgFile,
+		Body:     name,
+		FileName: name,
+		Info:     &event.FileInfo{MimeType: mimeType, Size: len(data)},
+	}
+	upload := mautrix.ReqUploadMedia{ContentType: mimeType, FileName: name}
+	var file *attachment.EncryptedFile
+	if encrypted {
+		file = attachment.NewEncryptedFile()
+		file.EncryptInPlace(data) // data is the caller's; SendFile owns it from here
+		upload.ContentBytes = data
+		upload.ContentType = "application/octet-stream"
+		upload.FileName = ""
+	} else {
+		upload.ContentBytes = data
+	}
+	resp, err := c.cli.UploadMedia(ctx, upload)
+	if err != nil {
+		return "", fmt.Errorf("uploading %s: %w", name, err)
+	}
+	if file != nil {
+		content.File = &event.EncryptedFileInfo{EncryptedFile: *file, URL: resp.ContentURI.CUString()}
+	} else {
+		content.URL = resp.ContentURI.CUString()
+	}
+	return c.sendContent(ctx, rid, encrypted, &content)
+}
+
+// sendContent posts one m.room.message, encrypted when the room is.
+func (c *Client) sendContent(ctx context.Context, rid id.RoomID, encrypted bool, content *event.MessageEventContent) (id.EventID, error) {
 	if !encrypted {
-		resp, err := c.cli.SendMessageEvent(ctx, rid, event.EventMessage, &content)
+		resp, err := c.cli.SendMessageEvent(ctx, rid, event.EventMessage, content)
 		if err != nil {
 			return "", fmt.Errorf("sending to %s: %w", rid, err)
 		}
@@ -374,7 +432,7 @@ func (c *Client) Send(ctx context.Context, rid id.RoomID, markdown string) (id.E
 	if c.crypto == nil {
 		return "", ErrCannotEncrypt
 	}
-	enc, err := c.crypto.Encrypt(ctx, rid, event.EventMessage, &content)
+	enc, err := c.crypto.Encrypt(ctx, rid, event.EventMessage, content)
 	if err != nil {
 		return "", fmt.Errorf("encrypting for %s: %w", rid, err)
 	}

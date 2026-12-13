@@ -8,7 +8,7 @@ An [MCP](https://modelcontextprotocol.io) server that lets an AI agent read and 
 
 - Reads and decrypts history, including rooms from before this device existed (key-backup restore).
 - Sends Markdown, as plain text and HTML, into encrypted rooms.
-- **Writes are dry runs by default.** `send` only sends when the agent passes `yes: true`.
+- **Writes are dry runs by default.** `send` and `send_file` only send when the agent passes `yes: true`.
 - Finds rooms by id, alias, user (the DM with them) or name. An ambiguous name lists the candidates instead of guessing.
 
 ## Quick start
@@ -44,6 +44,7 @@ State lives in `~/.local/state/go-element` (`--dir` or `GO_ELEMENT_DIR`): `sessi
 | `members` | `room` | joined members of a room |
 | `history` | `room`, `limit?` (default 20, max 200) | newest messages, oldest first, decrypted when this device has the keys |
 | `send` | `room`, `text`, `yes?` | Markdown message. **Dry run unless `yes: true`**; the dry run returns the resolved room and member count |
+| `send_file` | `room`, `path`, `name?`, `yes?` | upload a local file (absolute path, up to 50 MiB) as an `m.file`; in an encrypted room the file is encrypted before upload. **Dry run unless `yes: true`**; the dry run returns the room, file name and size |
 | `mark_read` | `room` | mark a room read up to its latest event |
 | `verification` | | this device's verification state, and the emojis while `comparing` |
 | `verification_confirm` | `match` | answer a pending emoji comparison; `true` only after you compared the emojis |
@@ -72,7 +73,7 @@ MCP client ──stdio──▶ go-element mcp ──▶ mautrix client ──HT
 - `verify` imports your cross-signing keys from secret storage with the recovery key, then signs this device and your master key. Other clients then show the session as verified. `verify --status` only reports, and exits non-zero while the device is unverified.
 - `listen` is the interactive way: it waits for a verification request from your own other session (Element: Settings > Sessions > go-element > Verify session), prints the emojis, and confirms when you type `y`.
 - `mcp` answers those requests too, while it serves. It accepts a request from your own account only and starts emoji (SAS) verification. Because stdin carries MCP, the comparison goes through two tools: `verification` shows the state (`idle`, `requested`, `ready`, `comparing`, `done`, `failed`) and the emojis, and `verification_confirm` with `match: true` confirms. Confirm only after you compared the emojis yourself; an unanswered comparison fails after 5 minutes.
-- `send` reads the room's state from the server before every send and **refuses to send plaintext into an encrypted room**. (An early build sent plaintext because its state cache had not seen the room's encryption event.)
+- `send` and `send_file` read the room's state from the server before every send and **refuse to send plaintext into an encrypted room**; `send_file` uploads only ciphertext there. (An early build sent plaintext because its state cache had not seen the room's encryption event.)
 - `[undecryptable: ...]` means this device does not have that room key: the message is newer than the last backup and its sender has not shared the key.
 - The recovery key and the session file are as sensitive as your password. Do not put them in a repository.
 

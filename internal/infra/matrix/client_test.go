@@ -93,6 +93,13 @@ func (f *fakeHS) handler() http.Handler {
 			string(group): map[string]any{"unread_notifications": map[string]any{"notification_count": 4, "highlight_count": 0}},
 		}}})
 	})
+	mux.HandleFunc("/_matrix/media/v3/upload", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.sent = append(f.sent, r.Method+" "+r.URL.Path)
+		f.body = append(f.body, map[string]any{"content_type": r.Header.Get("Content-Type"), "filename": r.URL.Query().Get("filename")})
+		f.mu.Unlock()
+		_, _ = w.Write([]byte(`{"content_uri":"mxc://hs/file"}`))
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
 		_, _ = w.Write([]byte(`{"event_id":"$sent"}`))
@@ -217,5 +224,45 @@ func TestSendRefusesPlaintextIntoEncryptedRoom(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.sent) != 0 {
 		t.Fatalf("nothing may be sent, got %v", f.sent)
+	}
+}
+
+func TestSendFile(t *testing.T) {
+	t.Parallel()
+	c, f := newTestClient(t, nil)
+
+	ev, err := c.SendFile(context.Background(), dmRoom, "cert.p12", "application/x-pkcs12", []byte("p12 bytes"))
+	if err != nil || ev != "$sent" {
+		t.Fatalf("SendFile = %q, %v", ev, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sent) != 2 || f.sent[0] != "POST /_matrix/media/v3/upload" ||
+		!strings.HasPrefix(f.sent[1], "PUT /_matrix/client/v3/rooms/!dm:hs/send/m.room.message/") {
+		t.Fatalf("want upload then send: %v", f.sent)
+	}
+	if f.body[0]["content_type"] != "application/x-pkcs12" || f.body[0]["filename"] != "cert.p12" {
+		t.Fatalf("upload: %v", f.body[0])
+	}
+	b := f.body[1]
+	info, _ := b["info"].(map[string]any)
+	if b["msgtype"] != "m.file" || b["body"] != "cert.p12" || b["url"] != "mxc://hs/file" || info["size"] != float64(9) {
+		t.Fatalf("file message: %v", b)
+	}
+}
+
+// An encrypted room must never get a plaintext upload, nor a message pointing at one.
+func TestSendFileRefusesPlaintextIntoEncryptedRoom(t *testing.T) {
+	t.Parallel()
+	c, f := newTestClient(t, nil)
+
+	_, err := c.SendFile(context.Background(), secret, "cert.p12", "", []byte("p12 bytes"))
+	if !errors.Is(err, ErrCannotEncrypt) {
+		t.Fatalf("want ErrCannotEncrypt, got %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sent) != 0 {
+		t.Fatalf("nothing may be uploaded or sent, got %v", f.sent)
 	}
 }
